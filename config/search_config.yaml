@@ -11,7 +11,7 @@ scoring_weights:
   location_match: 0.30          # Remote=30pts, preferred city=20pts, hybrid=10pts
   salary_match: 0.20            # Meets minimum=10pts, meets preferred=20pts
   qualification_match: 0.25     # Skills/experience overlap
-  company_reputation: 0.10      # Based on company size, ratings
+  company_reputation: 0.10      # Based on company data
   seniority_match: 0.10         # Role level vs user's experience level
   deadline_urgency: 0.05        # Application deadline proximity
 
@@ -21,14 +21,23 @@ follow_up:
   max_follow_ups: 2             # Maximum follow-ups per application
 
 platforms:
-  jsearch:
-    enabled: true               # JSearch (Indeed + LinkedIn aggregator)
+  indeed:
+    enabled: true               # Scraped via Apify (bebity/indeed-scraper)
     results_per_query: 10
-  adzuna:
-    enabled: true               # Adzuna (free, no strict rate limits)
-    results_per_query: 20
+  linkedin:
+    enabled: true               # Scraped via Apify (misceres/linkedin-jobs-scraper)
+    results_per_query: 10
+
+# Aliases used by SearchConfig model
+jsearch_results_per_query: 10
+adzuna_results_per_query: 10
 
 cover_letter:
   min_words: 300
   max_words: 400
   model: "claude-opus-4-6"
+
+google:
+  drive_folder: "Job Search Automation"   # Google Drive folder name
+  tracker_sheet: "Application Tracker"    # Google Sheets tracker name
+  save_cover_letters_as_docs: true        # Save each cover letter as a Google Doc

@@ -1,12 +1,19 @@
 """
-Email manager — handles approval requests, application submissions, and follow-ups.
+Email manager — sends approval requests, application confirmations, and follow-ups
+via the Gmail API (OAuth2).
+
+Authentication:
+  1. Download credentials.json from Google Cloud Console (Gmail API enabled)
+  2. Run `python main.py auth` once to authorize → creates token.json
+  3. All subsequent sends use the cached token (auto-refreshed)
 
 All emails sent on the user's behalf are CC'd to the user.
-No application is submitted without explicit "Approve [Job Title]" reply.
+No application is submitted without explicit user approval.
 """
 from __future__ import annotations
 
-import smtplib
+import base64
+import os
 from datetime import date
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -15,64 +22,142 @@ from pathlib import Path
 from src.config_loader import get_env
 from src.models import ApplicationRecord, CoverLetter, JobListing, UserProfile
 
+CREDENTIALS_PATH = Path(get_env("GOOGLE_CREDENTIALS_PATH") or "credentials.json")
+TOKEN_PATH = Path(get_env("GOOGLE_TOKEN_PATH") or "token.json")
 
-def _get_smtp_config() -> dict[str, str | int]:
-    """Load SMTP credentials from environment."""
-    return {
-        "host": get_env("SMTP_HOST") or "smtp.gmail.com",
-        "port": int(get_env("SMTP_PORT") or "587"),
-        "user": get_env("SMTP_USER"),
-        "password": get_env("SMTP_PASSWORD"),
-        "from_addr": get_env("EMAIL_FROM") or get_env("SMTP_USER"),
-    }
+GMAIL_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.compose",
+]
+
+
+# ---------------------------------------------------------------------------
+# Auth helpers
+# ---------------------------------------------------------------------------
+
+def _get_gmail_service():
+    """Build and return an authenticated Gmail API service object."""
+    try:
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from googleapiclient.discovery import build
+    except ImportError:
+        raise ImportError(
+            "Google API packages not installed.\n"
+            "Run: pip install google-api-python-client google-auth-oauthlib google-auth-httplib2"
+        )
+
+    creds = None
+
+    if TOKEN_PATH.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), GMAIL_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not CREDENTIALS_PATH.exists():
+                raise FileNotFoundError(
+                    f"Google credentials not found at '{CREDENTIALS_PATH}'.\n"
+                    "Download credentials.json from Google Cloud Console "
+                    "(APIs & Services → Credentials → OAuth 2.0 Client IDs).\n"
+                    "Then run: python main.py auth"
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(
+                str(CREDENTIALS_PATH), GMAIL_SCOPES
+            )
+            creds = flow.run_local_server(port=0)
+
+        with open(TOKEN_PATH, "w") as f:
+            f.write(creds.to_json())
+
+    return build("gmail", "v1", credentials=creds)
+
+
+def run_auth_flow() -> None:
+    """
+    Run the one-time OAuth2 authorization flow.
+    Call via: python main.py auth
+    """
+    print("Starting Gmail OAuth2 authorization...")
+    _get_gmail_service()
+    print(f"✅ Authorization complete. Token saved to '{TOKEN_PATH}'.")
+
+
+def is_email_configured() -> bool:
+    """Return True if Gmail credentials are in place."""
+    return TOKEN_PATH.exists() or CREDENTIALS_PATH.exists()
+
+
+# ---------------------------------------------------------------------------
+# Core send helper
+# ---------------------------------------------------------------------------
+
+def _build_message(
+    sender: str,
+    to: str,
+    subject: str,
+    body: str,
+    cc: list[str] | None = None,
+) -> dict:
+    """Build a base64-encoded Gmail API message."""
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = to
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    return {"raw": raw}
+
+
+def _send_via_gmail_api(
+    to: str,
+    subject: str,
+    body: str,
+    sender_email: str,
+    cc: list[str] | None = None,
+) -> bool:
+    """Send an email using the Gmail API. Returns True on success."""
+    try:
+        service = _get_gmail_service()
+        message = _build_message(sender_email, to, subject, body, cc)
+        service.users().messages().send(userId="me", body=message).execute()
+        return True
+    except FileNotFoundError as exc:
+        print(f"⚠ Gmail not configured: {exc}")
+        return False
+    except Exception as exc:
+        print(f"✗ Gmail send failed: {exc}")
+        return False
 
 
 def _send_email(
     to: str,
     subject: str,
     body: str,
+    sender_email: str,
     cc: list[str] | None = None,
-    reply_to: str | None = None,
 ) -> bool:
     """
-    Send an email via SMTP. Returns True on success, False on failure.
+    Route email through Gmail API. Prints to terminal as fallback.
     """
-    config = _get_smtp_config()
-
-    if not config["user"] or not config["password"]:
+    if not is_email_configured():
         print(
-            "[yellow]⚠ SMTP credentials not configured. Email not sent.[/yellow]\n"
-            "  Set SMTP_USER and SMTP_PASSWORD in your .env file.\n"
-            f"  Would have sent: '{subject}' to {to}"
+            f"\n⚠ Gmail not configured — printing email to terminal instead.\n"
+            f"Run 'python main.py auth' to set up Gmail.\n"
+            f"Subject: {subject}\nTo: {to}\n"
+            f"{'─'*60}\n{body}\n{'─'*60}"
         )
         return False
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = config["from_addr"]
-    msg["To"] = to
-    if cc:
-        msg["Cc"] = ", ".join(cc)
-    if reply_to:
-        msg["Reply-To"] = reply_to
-
-    msg.attach(MIMEText(body, "plain", "utf-8"))
-
-    try:
-        with smtplib.SMTP(config["host"], config["port"]) as server:
-            server.ehlo()
-            server.starttls()
-            server.login(config["user"], config["password"])
-            recipients = [to] + (cc or [])
-            server.sendmail(config["from_addr"], recipients, msg.as_string())
-        return True
-    except smtplib.SMTPException as exc:
-        print(f"[red]✗ Email send failed: {exc}[/red]")
-        return False
+    return _send_via_gmail_api(to, subject, body, sender_email, cc)
 
 
 # ---------------------------------------------------------------------------
-# Approval request emails (Step 5 of the workflow)
+# Approval request emails (Step 5)
 # ---------------------------------------------------------------------------
 
 def send_approval_request(
@@ -81,21 +166,18 @@ def send_approval_request(
     profile: UserProfile,
     rank: int,
 ) -> bool:
-    """
-    Send the cover letter to the user's email for approval.
-    Subject follows the [ACTION REQUIRED] format from the spec.
-    """
+    """Email the cover letter draft to the user for approval."""
     subject = (
         f"[ACTION REQUIRED] Cover Letter for {job.title} at {job.company} — Please Approve"
     )
-
     salary_str = _format_salary(job)
-    score_breakdown = "\n".join(
+    score_lines = "\n".join(
         f"  • {k.replace('_', ' ').title()}: {v:.0f}pts"
         for k, v in job.score_breakdown.items()
     )
 
-    body = f"""Hi {profile.full_name.split()[0] if profile.full_name else 'there'},
+    first_name = profile.full_name.split()[0] if profile.full_name else "there"
+    body = f"""Hi {first_name},
 
 Your job search automation has found a strong match and drafted a cover letter for your review.
 
@@ -104,13 +186,13 @@ JOB #{rank}: {job.title}
 Company:  {job.company}
 Location: {job.location}
 Salary:   {salary_str}
-Platform: {job.source_platform.upper()}
-Apply URL: {job.apply_url}
-Match Score: {job.score}/100
+Source:   {job.source_platform.upper()}
+Apply:    {job.apply_url}
+Score:    {job.score}/100
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 WHY THIS SCORED WELL:
-{score_breakdown}
+{score_lines}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 COVER LETTER DRAFT ({cover_letter.word_count} words)
@@ -119,16 +201,15 @@ COVER LETTER DRAFT ({cover_letter.word_count} words)
 {cover_letter.content}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-ACTIONS:
 
+ACTIONS:
 ✅ APPROVE — Reply: "Approve {job.title}"
-✏️  EDIT    — Reply with your specific changes
-❌ SKIP    — Reply: "Skip {job.title}"
+✏️  EDIT   — Reply with your specific changes
+❌ SKIP   — Reply: "Skip {job.title}"
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-This email was generated by your Job Search Automation system.
-No application has been submitted yet. Your approval is required before anything is sent.
+No application has been submitted yet — your approval is required.
 
 Best,
 Job Search Automation
@@ -138,12 +219,12 @@ Job Search Automation
         to=profile.email,
         subject=subject,
         body=body,
-        reply_to=profile.email,
+        sender_email=profile.email,
     )
 
 
 # ---------------------------------------------------------------------------
-# Application submission emails (Step 6 of the workflow)
+# Application submission confirmation (Step 6)
 # ---------------------------------------------------------------------------
 
 def send_application_to_recruiter(
@@ -151,14 +232,9 @@ def send_application_to_recruiter(
     cover_letter: CoverLetter,
     profile: UserProfile,
     recruiter_email: str,
-    resume_path: str | None = None,
 ) -> bool:
-    """
-    Send the application email directly to a recruiter (if email found).
-    Always CC's the user.
-    """
+    """Send application email to a recruiter (CC's the user)."""
     subject = f"Application for {job.title} — {profile.full_name}"
-
     body = f"""Dear Hiring Team,
 
 {cover_letter.content}
@@ -171,12 +247,12 @@ def send_application_to_recruiter(
 
 Please find my resume attached.
 """
-
     return _send_email(
         to=recruiter_email,
         subject=subject,
         body=body,
-        cc=[profile.email],  # Always CC the user
+        sender_email=profile.email,
+        cc=[profile.email],
     )
 
 
@@ -185,12 +261,10 @@ def send_application_confirmation(
     profile: UserProfile,
     method: str,
 ) -> bool:
-    """
-    Notify the user that their application has been submitted.
-    """
+    """Notify user their application was submitted."""
     subject = f"✅ Application Submitted: {job.title} at {job.company}"
-
-    body = f"""Hi {profile.full_name.split()[0] if profile.full_name else 'there'},
+    first_name = profile.full_name.split()[0] if profile.full_name else "there"
+    body = f"""Hi {first_name},
 
 Your application has been submitted!
 
@@ -204,25 +278,24 @@ Apply URL:  {job.apply_url}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 NEXT STEPS:
-• A follow-up reminder has been scheduled for 7 days from now
-• You'll receive an email if no response is received within 14 days
-• Check your Application Tracker (data/applications.csv) for status
+• A follow-up reminder is scheduled for 7 days from now
+• Check your Application Tracker in Google Sheets for status
 
 Good luck! 🍀
 
 Best,
 Job Search Automation
 """
-
     return _send_email(
         to=profile.email,
         subject=subject,
         body=body,
+        sender_email=profile.email,
     )
 
 
 # ---------------------------------------------------------------------------
-# Follow-up emails (Step 7 of the workflow)
+# Follow-up emails (Step 7)
 # ---------------------------------------------------------------------------
 
 def send_follow_up_draft(
@@ -230,17 +303,14 @@ def send_follow_up_draft(
     profile: UserProfile,
     days_since_applying: int,
 ) -> str:
-    """
-    Generate a polite follow-up email draft for user approval.
-    Returns the draft text (does NOT send automatically).
-    """
+    """Generate a polite follow-up email draft (does NOT send it)."""
     return f"""Subject: Following Up — {record.job_title} Application
 
 Dear Hiring Team,
 
-I hope this message finds you well. I'm following up on my application for the {record.job_title} position, which I submitted {days_since_applying} days ago.
+I hope this message finds you well. I'm following up on my application for the {record.job_title} position, submitted {days_since_applying} days ago.
 
-I remain very excited about the opportunity to contribute to your team and would love to learn more about next steps in the hiring process. Please don't hesitate to reach out if you need any additional information from me.
+I remain very excited about the opportunity to contribute to your team and would love to learn about next steps. Please don't hesitate to reach out if you need any additional information.
 
 Thank you for your time and consideration.
 
@@ -256,44 +326,36 @@ def send_follow_up_request(
     profile: UserProfile,
     days_since_applying: int,
 ) -> bool:
-    """
-    Email the user asking if they'd like to send a follow-up.
-    Includes the draft for their review.
-    """
+    """Email the user asking if they'd like to send a follow-up."""
     subject = (
         f"[Follow-Up Needed] {record.job_title} at {record.company} "
         f"({days_since_applying} days — no response)"
     )
-
     draft = send_follow_up_draft(record, profile, days_since_applying)
-
-    body = f"""Hi {profile.full_name.split()[0] if profile.full_name else 'there'},
+    first_name = profile.full_name.split()[0] if profile.full_name else "there"
+    body = f"""Hi {first_name},
 
 It has been {days_since_applying} days since you applied to {record.job_title} at {record.company} with no response.
 
-Here is a draft follow-up email for your review:
+Here is a draft follow-up for your review:
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-DRAFT FOLLOW-UP EMAIL:
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
 {draft}
-
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ACTIONS:
-✅ SEND    — Reply "Send follow-up {record.job_title}" to send this email
-✏️  EDIT   — Reply with changes to the draft
-❌ ARCHIVE — Reply "Archive {record.job_title}" to stop tracking this application
+✅ SEND    — Reply "Send follow-up {record.job_title}"
+✏️  EDIT   — Reply with changes
+❌ ARCHIVE — Reply "Archive {record.job_title}"
 
 Best,
 Job Search Automation
 """
-
     return _send_email(
         to=profile.email,
         subject=subject,
         body=body,
+        sender_email=profile.email,
     )
 
 
@@ -309,9 +371,3 @@ def _format_salary(job: JobListing) -> str:
     elif job.salary_min:
         return f"From ${job.salary_min:,.0f}"
     return "Not specified"
-
-
-def is_email_configured() -> bool:
-    """Check if SMTP is configured and ready to use."""
-    config = _get_smtp_config()
-    return bool(config["user"] and config["password"])

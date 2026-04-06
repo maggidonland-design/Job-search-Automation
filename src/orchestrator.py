@@ -25,6 +25,12 @@ from src.email_manager import (
     send_application_confirmation,
 )
 from src.follow_up import check_and_send_follow_ups, print_follow_up_report
+from src.google_docs import (
+    get_tracker_url,
+    is_google_configured,
+    save_cover_letter_as_doc,
+    upsert_sheet_record,
+)
 from src.job_ranker import rank_jobs
 from src.job_search import collect_jobs
 from src.models import ApplicationMethod, JobListing, UserProfile, SearchConfig
@@ -36,6 +42,7 @@ from src.tracker import (
     mark_skipped,
     mark_submitted,
     print_tracker_summary,
+    upsert_record,
 )
 
 console = Console()
@@ -240,17 +247,23 @@ def run_search_and_apply_workflow() -> None:
 
     # ── STEP 4–5: Cover letter generation + approval ─────────────────────────
     email_ready = is_email_configured()
+    google_ready = is_google_configured()
+
     if not email_ready:
         console.print(
-            "\n[yellow]⚠ Email not configured — cover letters will be printed to the terminal.[/yellow]\n"
-            "Set SMTP credentials in .env to enable email-based approval flow."
+            "\n[yellow]⚠ Gmail not configured — cover letters will be printed to the terminal.[/yellow]\n"
+            "Run [bold]python main.py auth[/bold] to connect Gmail."
         )
+    if google_ready:
+        tracker_url = get_tracker_url()
+        if tracker_url:
+            console.print(f"📊 Tracker: [link={tracker_url}]{tracker_url}[/link]")
 
     for i, job in enumerate(selected_jobs, 1):
         console.print(f"\n[bold]Step 4:[/bold] Generating cover letter {i}/{len(selected_jobs)}: "
                       f"[cyan]{job.title}[/cyan] @ {job.company}...")
 
-        # Add to tracker
+        # Add to CSV tracker
         record = get_record(job.job_id)
         if not record:
             record = add_application(job)
@@ -264,7 +277,19 @@ def run_search_and_apply_workflow() -> None:
 
         console.print(f"✅ Cover letter written ({cover_letter.word_count} words)")
 
-        # STEP 5: Approval gate
+        # Save to Google Docs
+        doc_url = ""
+        if google_ready:
+            with console.status("Saving cover letter to Google Docs..."):
+                doc_url = save_cover_letter_as_doc(cover_letter, job) or ""
+            if doc_url:
+                console.print(f"📄 Saved to Docs: [link={doc_url}]{doc_url}[/link]")
+
+        # Sync to Google Sheets tracker
+        if google_ready:
+            upsert_sheet_record(record, job, doc_url)
+
+        # STEP 5: Approval gate — Gmail
         if email_ready:
             console.print(f"[bold]Step 5:[/bold] Sending approval request to {profile.email}...")
             sent = send_approval_request(job, cover_letter, profile, i)
@@ -275,12 +300,10 @@ def run_search_and_apply_workflow() -> None:
             else:
                 console.print("[yellow]Email not sent — printing cover letter below:[/yellow]")
                 _print_cover_letter_inline(job, cover_letter, i)
+                _interactive_approval(job, cover_letter, profile, record, job, doc_url)
         else:
             _print_cover_letter_inline(job, cover_letter, i)
-
-        # Interactive approval if running interactively (no email)
-        if not email_ready:
-            _interactive_approval(job, cover_letter, profile, record)
+            _interactive_approval(job, cover_letter, profile, record, job, doc_url)
 
 
 def _print_cover_letter_inline(job: JobListing, cover_letter, rank: int) -> None:
@@ -289,7 +312,14 @@ def _print_cover_letter_inline(job: JobListing, cover_letter, rank: int) -> None
     console.print(format_cover_letter_for_review(cover_letter, job, rank))
 
 
-def _interactive_approval(job: JobListing, cover_letter, profile: UserProfile, record) -> None:
+def _interactive_approval(
+    job: JobListing,
+    cover_letter,
+    profile: UserProfile,
+    record,
+    job_listing: JobListing | None = None,
+    doc_url: str = "",
+) -> None:
     """Handle interactive approval when email isn't configured."""
     console.print(
         "\n[bold yellow]ACTION REQUIRED[/bold yellow]\n"
@@ -302,16 +332,20 @@ def _interactive_approval(job: JobListing, cover_letter, profile: UserProfile, r
 
     if choice == "a":
         mark_approved(job.job_id)
-        # In a real system, this would navigate to the application URL
         console.print(
             f"\n✅ Approved! Open this URL to complete the application:\n"
             f"   [link={job.apply_url}]{job.apply_url}[/link]\n"
         )
-        mark_submitted(job.job_id, ApplicationMethod.COMPANY_PORTAL)
+        updated = mark_submitted(job.job_id, ApplicationMethod.COMPANY_PORTAL)
         send_application_confirmation(job, profile, "Company Portal")
-        console.print(f"📊 Application logged to tracker.")
+        # Sync updated status to Google Sheets
+        if updated and is_google_configured():
+            upsert_sheet_record(updated, job_listing or job, doc_url)
+        console.print("📊 Application logged to tracker.")
     elif choice == "s":
-        mark_skipped(job.job_id)
+        updated = mark_skipped(job.job_id)
+        if updated and is_google_configured():
+            upsert_sheet_record(updated, job_listing or job, doc_url)
         console.print("[dim]Skipped.[/dim]")
     else:
         console.print("[dim]Marked for later review.[/dim]")

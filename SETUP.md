@@ -1,5 +1,17 @@
 # Job Search & Application Automation — Setup Guide
 
+## Services Used
+
+| Service | Purpose |
+|---------|---------|
+| **Apify** | Scrapes Indeed and LinkedIn for real job listings |
+| **Gmail** | Sends cover letter approval requests and application confirmations |
+| **Google Docs** | Saves each cover letter as a formatted Google Doc |
+| **Google Sheets** | Maintains the Application Tracker (auto-synced) |
+| **Claude (Anthropic)** | Generates personalized cover letters |
+
+---
+
 ## Quick Start
 
 ### 1. Install Dependencies
@@ -12,28 +24,51 @@ pip install -r requirements.txt
 
 ```bash
 cp .env.example .env
-# Edit .env with your API keys
+# Edit .env with your keys (see below)
 ```
 
-**Required:**
-- `ANTHROPIC_API_KEY` — Get yours at https://console.anthropic.com (required for cover letter generation)
+### 3. Get Your API Keys
 
-**For real job listings (choose at least one):**
-- `RAPIDAPI_KEY` — Sign up at https://rapidapi.com/letscrape-6bRBa3QguO5/api/jsearch (free tier: 200 req/month) — searches Indeed, LinkedIn, Glassdoor
-- `ADZUNA_APP_ID` + `ADZUNA_API_KEY` — Register at https://developer.adzuna.com (free, generous limits)
+#### Anthropic (Claude) — Required
+1. Go to https://console.anthropic.com
+2. Create an API key
+3. Add to `.env`: `ANTHROPIC_API_KEY=...`
 
-**For email approval flow (recommended):**
-- `SMTP_USER` + `SMTP_PASSWORD` — Gmail with App Password recommended
-  - Enable 2FA on Gmail → Google Account → Security → App Passwords → Create "Mail" password
+#### Apify — Required for real job listings
+1. Sign up at https://apify.com (free plan available)
+2. Go to Settings → Integrations → API token
+3. Add to `.env`: `APIFY_API_TOKEN=...`
 
-### 3. Fill in Your Profile
+> **Free tier:** Apify gives $5/month in free usage credits — enough for ~10 job searches/month using the Indeed and LinkedIn actors.
 
-Edit `config/user_profile.yaml` with your details:
+#### Google APIs (Gmail + Docs + Sheets) — Recommended
+1. Go to https://console.cloud.google.com
+2. Create a new project (e.g., "Job Search Automation")
+3. Enable these APIs:
+   - Gmail API
+   - Google Docs API
+   - Google Sheets API
+   - Google Drive API
+4. Go to **APIs & Services → Credentials**
+5. Click **Create Credentials → OAuth 2.0 Client ID**
+6. Application type: **Desktop app**
+7. Download the JSON file and save as `credentials.json` in the project root
+8. Run the one-time authorization:
+
+```bash
+python main.py auth
+```
+
+A browser window will open. Sign in with your Google account and grant access. A `token.json` file will be created automatically.
+
+### 4. Fill in Your Profile
+
+Edit `config/user_profile.yaml`:
 
 ```yaml
 personal:
   full_name: "Jane Smith"
-  email: "jane@example.com"
+  email: "jane@gmail.com"
   phone: "+1-555-0100"
   linkedin_url: "https://linkedin.com/in/janesmith"
   current_location: "Austin, TX"
@@ -58,15 +93,23 @@ skills:
 salary:
   preferred_usd: 160000
   minimum_usd: 130000
+
+cover_letter:
+  tone: "confident"    # formal | conversational | confident | warm
+  achievements:
+    - description: "Led backend rewrite"
+      metric: "reduced latency by 40%"
+    - description: "Mentored junior engineers"
+      metric: "team of 5 across 2 quarters"
 ```
 
-### 4. Validate Setup
+### 5. Validate Setup
 
 ```bash
 python main.py check
 ```
 
-### 5. Run the Search
+### 6. Run the Search
 
 ```bash
 python main.py search
@@ -78,52 +121,69 @@ python main.py search
 
 | Command | Description |
 |---------|-------------|
+| `python main.py auth` | One-time Google OAuth2 authorization |
 | `python main.py search` | Full workflow: search → rank → select → generate → approve → apply |
-| `python main.py follow-up` | Check & send follow-up reminders for pending applications |
-| `python main.py tracker` | View all tracked applications |
+| `python main.py follow-up` | Check and send follow-up reminders |
+| `python main.py tracker` | View all tracked applications in terminal |
 | `python main.py check` | Validate config and API connectivity |
-| `python main.py follow-up --dry-run` | Preview follow-ups without sending emails |
+| `python main.py follow-up --dry-run` | Preview follow-ups without sending |
 
 ---
 
 ## Workflow Overview
 
 ```
- STEP 1: Job Discovery
-   └─ Searches JSearch (Indeed + LinkedIn) and Adzuna simultaneously
-   └─ Falls back to demo listings if no API keys are set
+ STEP 1: Job Discovery (Apify)
+   └─ Scrapes Indeed via bebity/indeed-scraper actor
+   └─ Scrapes LinkedIn via misceres/linkedin-jobs-scraper actor
+   └─ Falls back to demo listings if no Apify token set
 
  STEP 2: Ranking & Filtering
    └─ Scores each job 0-100 using weighted criteria
-   └─ Filters out below-minimum salary, closed applications, >60% skill mismatch
+   └─ Filters out below-minimum salary, expired listings, >60% skill mismatch
 
  STEP 3: User Review ⏸ (YOU DECIDE)
    └─ Displays top 10 ranked jobs in a table
-   └─ Ask which ones to apply for (by number, "all", or "none")
+   └─ Select by number (e.g. 1,3,5), "all", or "none"
+   └─ Type q2 to inspect job #2 in detail
 
- STEP 4: Cover Letter Generation
-   └─ Claude generates a personalized, tailored cover letter per job
-   └─ Uses adaptive thinking to deeply analyze the job description
+ STEP 4: Cover Letter Generation (Claude)
+   └─ claude-opus-4-6 with adaptive thinking analyzes each job
+   └─ 300-400 word personalized letter per job
+   └─ Saved as a Google Doc in your Drive → "Job Search Automation" folder
 
- STEP 5: Approval Gate ⏸ (YOU APPROVE)
-   └─ Emails each cover letter to you with a [ACTION REQUIRED] subject
-   └─ Or prints to terminal if email not configured
-   └─ Nothing is sent until you explicitly approve
+ STEP 5: Approval Gate ⏸ (YOU APPROVE via Gmail)
+   └─ [ACTION REQUIRED] email sent to your Gmail inbox
+   └─ Cover letter draft included with score breakdown
+   └─ Reply "Approve [Job Title]" to submit
+   └─ Reply "Skip [Job Title]" to remove from queue
 
  STEP 6: Application Submission
-   └─ Submits approved applications via the appropriate method
-   └─ Logs every application to data/applications.csv
+   └─ Submits via company portal / LinkedIn Easy Apply
+   └─ Logs to Google Sheets (Application Tracker) + local CSV
 
  STEP 7: Follow-Up Reminders (run separately)
-   └─ 7 days after applying: sends you a draft follow-up for approval
-   └─ 14 days after applying: flags application for archiving decision
+   └─ 7 days: drafts polite follow-up email for your approval
+   └─ 14 days: flags for archiving decision
 ```
 
 ---
 
-## Automating Follow-Ups (Optional)
+## Google Drive Structure
 
-Add a daily cron job to check for follow-ups:
+After your first search, a folder called **"Job Search Automation"** will appear in your Google Drive containing:
+
+```
+📁 Job Search Automation/
+  📊 Application Tracker          ← Google Sheets tracker
+  📄 Cover Letter — [Title] at [Company]
+  📄 Cover Letter — [Title] at [Company]
+  ...
+```
+
+---
+
+## Automating Follow-Ups (Optional cron)
 
 ```bash
 # Run daily at 9 AM
@@ -134,28 +194,8 @@ Add a daily cron job to check for follow-ups:
 
 ## Guardrails
 
-- ❌ **Never applies without your explicit approval** — every application requires "Approve [Job Title]"
-- ❌ **Never uses a generic cover letter** — every letter is tailored to the specific job + company
-- ❌ **Never shares your data** outside of configured email/application channels
-- ✅ **Always CC's you** on every email sent on your behalf
-- ✅ **Always verifies** the job is still active before processing
-
----
-
-## Application Tracker
-
-All applications are logged to `data/applications.csv` with:
-
-| Column | Description |
-|--------|-------------|
-| job_id | Unique identifier |
-| job_title | Role title |
-| company | Company name |
-| apply_url | Application URL |
-| status | Current status |
-| method | How it was applied (email/portal/LinkedIn) |
-| date_applied | Date submitted |
-| follow_up_date | Next follow-up date |
-| notes | Any notes |
-
-Status values: `pending_review`, `approved`, `skipped`, `submitted`, `follow_up_sent`, `response_received`, `archived`
+- ❌ **Never applies without your explicit approval**
+- ❌ **Never sends generic cover letters** — every letter is tailored per job
+- ✅ **CC's you on every outgoing email**
+- ✅ **Saves every cover letter** to Google Docs before sending
+- ✅ **Syncs all status changes** to the Google Sheets tracker in real time
