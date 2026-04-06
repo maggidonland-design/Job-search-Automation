@@ -1,0 +1,56 @@
+# ============================================================
+# USER PROFILE — Fill in all fields before running
+# ============================================================
+
+personal:
+  full_name: ""
+  email: ""
+  phone: ""
+  linkedin_url: ""
+  portfolio_url: ""
+  current_location: ""          # e.g., "New York, NY"
+  open_to_relocation: false
+
+career:
+  field: ""                     # e.g., "Software Engineering"
+  target_titles:                # Job titles to search for
+    - ""
+    - ""
+  years_of_experience: 0
+  experience_level: ""          # "entry", "mid", "senior", "executive"
+  highest_qualification: ""     # e.g., "Bachelor's in Computer Science"
+
+skills:
+  required:                     # Must-have skills
+    - ""
+  preferred:                    # Nice-to-have skills
+    - ""
+  certifications:               # Professional certifications
+    - ""
+
+salary:
+  preferred_usd: 0              # e.g., 120000
+  minimum_usd: 0                # e.g., 90000
+  currency: "USD"
+
+location_preferences:
+  - type: "remote"              # Highest priority
+    priority: 1
+  - type: "preferred_city"
+    value: ""                   # e.g., "Austin, TX"
+    priority: 2
+  - type: "hybrid"
+    max_commute_miles: 30
+    priority: 3
+
+cover_letter:
+  tone: "confident"             # "formal", "conversational", "confident", "warm"
+  achievements:                 # Quantifiable achievements to highlight
+    - description: ""
+      metric: ""                # e.g., "increased sales by 35%"
+    - description: ""
+      metric: ""
+  resume_path: ""               # Path to your resume file (for reference)
+
+job_type:
+  - "full-time"                 # Options: "full-time", "part-time", "contract", "internship"
